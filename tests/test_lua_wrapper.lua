@@ -150,7 +150,8 @@ local function make_subs()
             align = 5,
             margin_l = 20,
             margin_r = 20,
-            margin_v = 20,
+            margin_t = 20,
+            margin_b = 20,
             encoding = 1,
         },
         {
@@ -174,7 +175,8 @@ local function make_subs()
             align = 5,
             margin_l = 20,
             margin_r = 20,
-            margin_v = 20,
+            margin_t = 20,
+            margin_b = 20,
             encoding = 1,
         },
         {
@@ -187,7 +189,8 @@ local function make_subs()
             actor = "",
             margin_l = 0,
             margin_r = 0,
-            margin_v = 0,
+            margin_t = 0,
+            margin_b = 0,
             effect = "",
             text = "{\\an5\\pos(640,360)}بسم الله",
         },
@@ -201,12 +204,26 @@ local function make_subs()
             actor = "",
             margin_l = 0,
             margin_r = 0,
-            margin_v = 0,
+            margin_t = 0,
+            margin_b = 0,
             effect = "",
             text = "{\\an5\\pos(640,360)}InkFlow",
         },
     }
     subs.insert = function(idx, line)
+        assert(type(line) == "table", "line must be a table")
+        assert(line.class == "dialogue", "line.class must be 'dialogue'")
+        assert(type(line.comment) == "boolean", "line.comment must be boolean")
+        assert(type(line.layer) == "number", "line.layer must be number")
+        assert(type(line.start_time) == "number", "line.start_time must be number")
+        assert(type(line.end_time) == "number", "line.end_time must be number")
+        assert(type(line.style) == "string", "line.style must be string")
+        assert(type(line.actor) == "string", "line.actor must be string")
+        assert(type(line.margin_l) == "number", "line.margin_l must be number")
+        assert(type(line.margin_r) == "number", "line.margin_r must be number")
+        assert(type(line.margin_t) == "number", "line.margin_t must be number (Aegisub AssDialogue requirement!)")
+        assert(type(line.effect) == "string", "line.effect must be string")
+        assert(type(line.text) == "string", "line.text must be string")
         table.insert(subs, idx, line)
     end
     return subs

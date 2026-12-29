@@ -536,7 +536,7 @@ local function extract_script_info(subs)
                 alignment = tonumber(line.align) or 2,
                 margin_l = tonumber(line.margin_l) or 10,
                 margin_r = tonumber(line.margin_r) or 10,
-                margin_v = tonumber(line.margin_v) or 10,
+                margin_v = tonumber(line.margin_t or line.margin_v) or 10,
                 encoding = tonumber(line.encoding) or 1,
             }
         end
@@ -612,16 +612,19 @@ local function resolve_python_exe(cfg)
     return IS_WINDOWS and "python" or "python3"
 end
 
+local _tmp_counter = 0
+
 local function make_temp_path(suffix)
-    local base = os.tmpname()
-    -- On Windows os.tmpname() may omit TMPDIR or return leading backslash
-    if IS_WINDOWS and base:sub(1, 1) == "\\" then
+    _tmp_counter = _tmp_counter + 1
+    local stamp = tostring(os.time()) .. "_" .. tostring(_tmp_counter) .. "_" .. tostring(math.random(100000, 999999))
+    if IS_WINDOWS then
         local tmpdir = os.getenv("TEMP") or os.getenv("TMP") or "."
-        base = tmpdir .. base
+        tmpdir = tmpdir:gsub("[/\\]+$", "")
+        return tmpdir .. "\\inkflow_" .. stamp .. tostring(suffix or "")
     end
-    -- Clean empty placeholder created by os.tmpname()
-    os.remove(base)
-    return base .. suffix
+    local tmpdir = os.getenv("TMPDIR") or "/tmp"
+    tmpdir = tmpdir:gsub("/+$", "")
+    return tmpdir .. "/inkflow_" .. stamp .. tostring(suffix or "")
 end
 
 local function is_python_script(path)
@@ -767,8 +770,12 @@ local function apply_result_to_cfg(cfg, res)
 end
 
 local function show_error(msg)
+    local text = tostring(msg or "Unknown error")
+    if aegisub.log then
+        aegisub.log("[InkFlow] %s\n", text)
+    end
     aegisub.dialog.display(
-        { { class = "label", x = 0, y = 0, width = 4, height = 3, label = msg } },
+        { { class = "textbox", name = "err_msg", x = 0, y = 0, width = 50, height = 8, text = text } },
         { "OK" }
     )
 end
@@ -853,7 +860,7 @@ local function inkflow_macro(subs, sel)
                 actor = line.actor or "",
                 margin_l = line.margin_l or 0,
                 margin_r = line.margin_r or 0,
-                margin_v = line.margin_v or 0,
+                margin_v = line.margin_t or line.margin_v or 0,
                 effect = line.effect or "",
                 text = line.text or "",
                 style = st,
@@ -886,12 +893,12 @@ local function inkflow_macro(subs, sel)
 
     -- Group generated events by original line index and insert in reverse index order
     table.sort(payload.results, function(a, b)
-        return (a.index or 0) > (b.index or 0)
+        return (tonumber(a.index) or 0) > (tonumber(b.index) or 0)
     end)
 
     for _, item in ipairs(payload.results) do
-        local orig_idx = item.index
-        local orig_line = subs[orig_idx]
+        local orig_idx = math.floor(tonumber(item.index) or 0)
+        local orig_line = orig_idx > 0 and subs[orig_idx] or nil
         if orig_line then
             -- Comment out original guide line
             orig_line.comment = true
@@ -901,21 +908,35 @@ local function inkflow_macro(subs, sel)
             local evs = item.events or {}
             for k = #evs, 1, -1 do
                 local ev = evs[k]
-                local new_line = {
-                    class = "dialogue",
-                    section = "[Events]",
-                    comment = (ev.event_type == "Comment"),
-                    layer = ev.layer or orig_line.layer or 0,
-                    start_time = ev.start_ms or orig_line.start_time,
-                    end_time = ev.end_ms or orig_line.end_time,
-                    style = ev.style or orig_line.style,
-                    actor = ev.name or orig_line.actor or "",
-                    margin_l = ev.margin_l or 0,
-                    margin_r = ev.margin_r or 0,
-                    margin_v = ev.margin_v or 0,
-                    effect = ev.effect or "",
-                    text = ev.text or "",
-                }
+                local new_line = {}
+                for fk, fv in pairs(orig_line) do
+                    if fk == "raw" then
+                        -- Skip raw so Aegisub regenerates it from structured fields
+                    elseif fk == "extra" and type(fv) == "table" then
+                        local ec = {}
+                        for ek, e_v in pairs(fv) do ec[ek] = e_v end
+                        new_line[fk] = ec
+                    else
+                        new_line[fk] = fv
+                    end
+                end
+                local st_ms = math.max(0, math.floor(tonumber(ev.start_ms) or orig_line.start_time or 0))
+                local en_ms = math.max(st_ms, math.floor(tonumber(ev.end_ms) or orig_line.end_time or 0))
+                local mv = math.max(0, math.floor(tonumber(ev.margin_v) or 0))
+                new_line.class = "dialogue"
+                new_line.section = "[Events]"
+                new_line.comment = (ev.event_type == "Comment")
+                new_line.layer = math.max(0, math.floor(tonumber(ev.layer) or orig_line.layer or 0))
+                new_line.start_time = st_ms
+                new_line.end_time = en_ms
+                new_line.style = tostring(ev.style or orig_line.style or "Default")
+                new_line.actor = tostring(ev.name or orig_line.actor or "")
+                new_line.margin_l = math.max(0, math.floor(tonumber(ev.margin_l) or 0))
+                new_line.margin_r = math.max(0, math.floor(tonumber(ev.margin_r) or 0))
+                new_line.margin_t = mv
+                new_line.margin_b = mv
+                new_line.effect = tostring(ev.effect or "")
+                new_line.text = tostring(ev.text or "")
                 subs.insert(orig_idx, new_line)
             end
         end
