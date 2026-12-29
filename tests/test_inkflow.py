@@ -452,3 +452,76 @@ def test_main_no_args_routes_to_gui(monkeypatch):
     assert inkflow.main([]) == 0
     assert called == [True]
 
+
+# -----------------------------------------------------------------------------
+# Pen-Tip Centering & Exclusive Voronoi Territory Regression Tests
+# -----------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_p1_pen_tip_centered_in_libass(tmp_path: Path):
+    st = inkflow.StyleSpec(name="S", fontname="DejaVu Sans", fontsize=72, outline=0, shadow=0, alignment=5)
+    for radius in (4, 12):
+        path_str = inkflow._make_circle_p1_path(radius)
+        ass_p = tmp_path / f"tip_r{radius}.ass"
+        png_p = tmp_path / f"tip_r{radius}.png"
+        ev = inkflow.AssEvent(
+            "Dialogue", 0, 0, 1000, "S", "", 0, 0, 0, "",
+            rf"{{\an5\pos(640,360)\bord0\shad0\1c&HFFFFFF&\p1}}{path_str}{{\p0}}",
+        )
+        ass_p.write_text(inkflow.build_default_ass_document(1280, 720, [st], [ev]), encoding="utf-8")
+        rgb = _render_ass_frame_png(ass_p, 0.5, 1280, 720, png_p)
+        ys, xs = np.nonzero(rgb.max(axis=2) > 128)
+        assert len(xs) > 0
+        assert abs(float(xs.mean()) - 640.0) <= 1.0, f"r={radius} x-center drifted: {xs.mean():.2f}"
+        assert abs(float(ys.mean()) - 360.0) <= 1.0, f"r={radius} y-center drifted: {ys.mean():.2f}"
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_voronoi_mask_prevents_neighbour_syllable_bleed(tmp_path: Path):
+    style = inkflow.StyleSpec(name="Ar", fontname="Amiri", fontsize=120, outline=2.0, shadow=0.0, alignment=5)
+    # Deliberately wide brush_radius=14.0 that would bleed into adjacent glyphs without Voronoi masking
+    cfg = inkflow.RevealConfig(
+        direction="Arabic (RTL Cursive)",
+        brush_radius=14.0,
+        easing="Linear",
+        end_hold_pct=0.0,
+        pen_tip_enabled=False,
+        fallback_fps=24.0,
+    )
+    job = inkflow.LineJob(
+        layer=0,
+        start_ms=0,
+        end_ms=1000,
+        style_name="Ar",
+        text=r"{\an5\pos(640,360)}بسم الله",
+        style=style,
+    )
+    events, pd = inkflow.compile_line_events(job, cfg, 1280, 720)
+    assert len(events) >= 10
+    # At the very first frame (only rightmost tip of بسم started), leftmost word (الله) must have ZERO revealed pixels
+    first_ass = tmp_path / "first_frame.ass"
+    ref_ass = tmp_path / "ref_frame.ass"
+    first_ass.write_text(inkflow.build_default_ass_document(1280, 720, [style], [events[0]]), encoding="utf-8")
+    ref_ass.write_text(
+        inkflow.build_default_ass_document(
+            1280, 720, [style],
+            [inkflow.AssEvent("Dialogue", 0, 0, 1000, "Ar", "", 0, 0, 0, "", job.text)],
+        ),
+        encoding="utf-8",
+    )
+    rgb_first = _render_ass_frame_png(first_ass, 0.01, 1280, 720, tmp_path / "first.png")
+    rgb_ref = _render_ass_frame_png(ref_ass, 0.5, 1280, 720, tmp_path / "ref.png")
+    fg_first = rgb_first.max(axis=2) > 90
+    fg_ref = rgb_ref.max(axis=2) > 90
+    ys_r, xs_r = np.nonzero(fg_ref)
+    mid_x = int(round((xs_r.min() + xs_r.max()) / 2.0))
+    # Left half (الله) must have zero pixels revealed at frame 0
+    assert int(fg_first[:, :mid_x].sum()) == 0, "Early RTL frame bled into neighbouring left word!"
+    # Right half (بسم) must have pixels revealed at frame 0
+    assert int(fg_first[:, mid_x:].sum()) > 0
+
+    # Also verify every segment carries an exclusive non-empty Voronoi territory
+    assert all(seg.territory is not None and not seg.territory.is_empty for seg in pd.segments)
+
+

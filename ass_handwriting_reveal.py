@@ -33,9 +33,47 @@ import sys
 import tempfile
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+def _preload_windows_fribidi() -> None:
+    """Ensure Pillow's vendored libraqm shim can load FriBiDi DLL on Windows."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        cand_dirs: List[Path] = []
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            cand_dirs.append(Path(meipass))
+        cand_dirs.append(Path(__file__).resolve().parent)
+        cand_dirs.append(Path(sys.executable).resolve().parent)
+
+        dll_names = ("fribidi-0.dll", "fribidi.dll", "libfribidi-0.dll")
+        for d in cand_dirs:
+            if not d.is_dir():
+                continue
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    os.add_dll_directory(str(d))
+                except OSError:
+                    pass
+            for name in dll_names:
+                fp = d / name
+                if fp.is_file():
+                    try:
+                        ctypes.CDLL(str(fp))
+                        return
+                    except OSError:
+                        pass
+    except Exception:
+        pass
+
+
+_preload_windows_fribidi()
+
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, features as pil_features
+from scipy.ndimage import distance_transform_edt
 from shapely.geometry import GeometryCollection, LineString, MultiPolygon, Point, Polygon
 from shapely.geometry.polygon import orient as shapely_orient
 from shapely.ops import unary_union
@@ -307,6 +345,7 @@ class StrokeComponent:
     centroid: Tuple[float, float]
     is_floating: bool
     polylines: List[List[Tuple[float, float]]] = field(default_factory=list)
+    territory: Optional[Any] = None
 
 
 @dataclass
@@ -315,6 +354,7 @@ class StrokeSegment:
     points: List[Tuple[float, float]]
     is_floating: bool = False
     line_index: int = 0
+    territory: Optional[Any] = None
 
 
 @dataclass
@@ -1223,15 +1263,15 @@ def _render_single_line_mask(
 def _classify_components(
     alpha_mask: np.ndarray,
     fs_px: float,
-) -> List[Tuple[int, np.ndarray, Tuple[int, int, int, int], float, Tuple[float, float], bool]]:
+) -> Tuple[List[Tuple[int, np.ndarray, Tuple[int, int, int, int], float, Tuple[float, float], bool]], np.ndarray]:
     """
     Separate main cursive bodies from floating dots / diacritics (nuqat, hamza, tashkeel, i/j dots).
-    Returns list of (comp_id, sub_mask_bool, bbox(x,y,w,h), area, (cx,cy), is_floating).
+    Returns (list of (comp_id, sub_mask_bool, bbox(x,y,w,h), area, (cx,cy), is_floating), labels_int32).
     """
     binary = (alpha_mask > 32).astype(np.uint8)
     num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
     if num_labels <= 1:
-        return []
+        return [], labels
 
     raw = []
     max_area = 0.0
@@ -1248,7 +1288,7 @@ def _classify_components(
         raw.append((cid, (x, y, w, h), area, (cx, cy)))
 
     if not raw:
-        return []
+        return [], labels
 
     # Core vertical band estimated from the larger components
     large = [r for r in raw if r[2] >= 0.22 * max_area]
@@ -1291,7 +1331,84 @@ def _classify_components(
         cid, sm, bb, ar, ct, _ = results[largest_idx]
         results[largest_idx] = (cid, sm, bb, ar, ct, False)
 
-    return results
+    return results, labels
+
+
+def _build_component_territories(
+    labels: np.ndarray,
+    comp_ids: Sequence[int],
+    pad_px: float,
+    canvas_x0_ass: float,
+    canvas_y0_ass: float,
+    ss: int,
+    frz: float = 0.0,
+    pos_x: float = 0.0,
+    pos_y: float = 0.0,
+) -> Dict[int, Any]:
+    """
+    Build an exclusive Voronoi territory polygon (in ASS screen coords) for each
+    connected component using Euclidean distance transform so wide reveal capsules
+    never bleed into neighbouring syllables or unrevealed floating dots.
+    """
+    if not comp_ids or labels.size == 0:
+        return {}
+    has_fg = bool(np.any(labels > 0))
+    if not has_fg:
+        return {}
+
+    dist, (iy, ix) = distance_transform_edt(labels == 0, return_indices=True)
+    nearest = labels[iy, ix]
+    pad_px = max(1.0, float(pad_px))
+    do_rot = abs(frz) > 1e-4
+
+    def _pts_to_ass(contour: np.ndarray) -> List[Tuple[float, float]]:
+        pts_raw = contour.reshape(-1, 2)
+        if do_rot:
+            return [
+                _rotate_point(canvas_x0_ass + float(px) / ss, canvas_y0_ass + float(py) / ss, pos_x, pos_y, frz)
+                for px, py in pts_raw
+            ]
+        return [(canvas_x0_ass + float(px) / ss, canvas_y0_ass + float(py) / ss) for px, py in pts_raw]
+
+    territories: Dict[int, Any] = {}
+    for cid in comp_ids:
+        mask = ((nearest == cid) & (dist <= pad_px)).astype(np.uint8)
+        if not np.any(mask):
+            continue
+        contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours or hierarchy is None:
+            continue
+        hier = hierarchy[0]
+        polys: List[Polygon] = []
+        for i, cnt in enumerate(contours):
+            if hier[i][3] != -1:
+                continue  # skip holes; handled with parent shell
+            shell = _pts_to_ass(cnt)
+            if len(shell) < 3:
+                continue
+            holes: List[List[Tuple[float, float]]] = []
+            child_idx = int(hier[i][2])
+            while child_idx != -1:
+                hole_pts = _pts_to_ass(contours[child_idx])
+                if len(hole_pts) >= 3:
+                    holes.append(hole_pts)
+                child_idx = int(hier[child_idx][0])
+            try:
+                poly = Polygon(shell, holes)
+                if not poly.is_valid:
+                    poly = poly.buffer(0)
+                if not poly.is_empty and poly.area > 0.05:
+                    polys.append(poly)
+            except Exception:
+                continue
+        if polys:
+            geom = unary_union(polys)
+            if not geom.is_valid:
+                geom = geom.buffer(0)
+            simp = geom.simplify(0.5, preserve_topology=True)
+            territories[cid] = simp if not simp.is_empty else geom
+
+    return territories
 
 
 def _skeletonize_component(sub_mask: np.ndarray, offset_x: int, offset_y: int) -> np.ndarray:
@@ -1557,21 +1674,29 @@ def _schedule_components_into_segments(
                             still_pending.append(fl)
                     if to_emit:
                         if current_chunk:
-                            segments.append(StrokeSegment(points=current_chunk, is_floating=False, line_index=line_index))
+                            segments.append(
+                                StrokeSegment(points=current_chunk, is_floating=False, line_index=line_index, territory=m.territory)
+                            )
                             current_chunk = [pt]  # keep continuity on host stroke
                         for fl in to_emit:
                             for fpoly in fl.polylines:
                                 if fpoly:
-                                    segments.append(StrokeSegment(points=fpoly, is_floating=True, line_index=line_index))
+                                    segments.append(
+                                        StrokeSegment(points=fpoly, is_floating=True, line_index=line_index, territory=fl.territory)
+                                    )
                         pending = still_pending
             if current_chunk:
-                segments.append(StrokeSegment(points=current_chunk, is_floating=False, line_index=line_index))
+                segments.append(
+                    StrokeSegment(points=current_chunk, is_floating=False, line_index=line_index, territory=m.territory)
+                )
 
         # Emit any remaining attached dots after host body finishes
         for fl in pending:
             for fpoly in fl.polylines:
                 if fpoly:
-                    segments.append(StrokeSegment(points=fpoly, is_floating=True, line_index=line_index))
+                    segments.append(
+                        StrokeSegment(points=fpoly, is_floating=True, line_index=line_index, territory=fl.territory)
+                    )
 
     return segments
 
@@ -1618,8 +1743,9 @@ def extract_reveal_geometry(
     all_segments: List[StrokeSegment] = []
     rendered_lines: List[Tuple[Image.Image, float, float]] = []  # (rgba, ass_x0, ass_y0)
 
-    eff_radius = max(1.0, float(config.brush_radius) + min(max(0.0, props.bord), 4.0))
+    eff_radius = max(1.0, float(config.brush_radius) + min(max(0.0, props.bord), 3.0))
     fs_eff_ass = props.fontsize * fy_scale
+    territory_pad_ass = max(props.bord, 0.0) + max(props.shad, 0.0) * 0.4 + 2.0
 
     for li, raw_line in enumerate(props.raw_lines):
         if not raw_line.strip():
@@ -1649,8 +1775,20 @@ def extract_reveal_geometry(
         canvas_y0_ass = line_baseline_y - baseline_y / ss
         rendered_lines.append((rgba, canvas_x0_ass, canvas_y0_ass))
 
-        # Connected-component separation + skeletonization
-        classified = _classify_components(alpha, fs_eff_ass * ss)
+        # Connected-component separation + exclusive Voronoi territory + skeletonization
+        classified, labels = _classify_components(alpha, fs_eff_ass * ss)
+        comp_ids = [item[0] for item in classified]
+        territories = _build_component_territories(
+            labels=labels,
+            comp_ids=comp_ids,
+            pad_px=territory_pad_ass * ss,
+            canvas_x0_ass=canvas_x0_ass,
+            canvas_y0_ass=canvas_y0_ass,
+            ss=ss,
+            frz=props.frz,
+            pos_x=props.pos_x,
+            pos_y=props.pos_y,
+        )
         stroke_comps: List[StrokeComponent] = []
         for cid, sub_mask, (bx, by, bw, bh), area, (cx, cy), is_floating in classified:
             skel_pts = _skeletonize_component(sub_mask, bx, by)
@@ -1679,6 +1817,7 @@ def extract_reveal_geometry(
                     centroid=(cx, cy),
                     is_floating=is_floating,
                     polylines=polylines_ass,
+                    territory=territories.get(cid),
                 )
             )
 
@@ -1800,12 +1939,12 @@ def geometry_to_ass_clip(
 def _build_arc_table(
     segments: Sequence[StrokeSegment],
     pen_lift_weight: float = 8.0,
-) -> Tuple[List[Tuple[float, float, Tuple[float, float], Tuple[float, float]]], float]:
+) -> Tuple[List[Tuple[float, float, Tuple[float, float], Tuple[float, float], Optional[Any]]], float]:
     """
-    Build a flat table of micro-steps: (d_start, d_end, p0, p1).
+    Build a flat table of micro-steps: (d_start, d_end, p0, p1, territory).
     Single-point segments become zero-length dot steps with small virtual weight.
     """
-    table: List[Tuple[float, float, Tuple[float, float], Tuple[float, float]]] = []
+    table: List[Tuple[float, float, Tuple[float, float], Tuple[float, float], Optional[Any]]] = []
     cursor = 0.0
     for si, seg in enumerate(segments):
         pts = seg.points
@@ -1815,7 +1954,7 @@ def _build_arc_table(
             cursor += pen_lift_weight
         if len(pts) == 1:
             w = max(2.0, pen_lift_weight * 0.5)
-            table.append((cursor, cursor + w, pts[0], pts[0]))
+            table.append((cursor, cursor + w, pts[0], pts[0], seg.territory))
             cursor += w
         else:
             for i in range(len(pts) - 1):
@@ -1823,20 +1962,21 @@ def _build_arc_table(
                 d = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
                 if d < 1e-4:
                     continue
-                table.append((cursor, cursor + d, p0, p1))
+                table.append((cursor, cursor + d, p0, p1, seg.territory))
                 cursor += d
     return table, cursor
 
 
 def _collect_slice_capsules(
-    table: Sequence[Tuple[float, float, Tuple[float, float], Tuple[float, float]]],
+    table: Sequence[Tuple[float, float, Tuple[float, float], Tuple[float, float], Optional[Any]]],
     start_idx: int,
     d_start: float,
     d_end: float,
     radius: float,
 ) -> Tuple[List[Any], int, Optional[Tuple[float, float]]]:
     """
-    Collect Shapely rounded capsules covering arc-length interval [d_start, d_end].
+    Collect Shapely rounded capsules covering arc-length interval [d_start, d_end],
+    strictly masked to each component's exclusive Voronoi territory when available.
     Returns (new_capsules, next_table_idx, active_tip_xy).
     """
     capsules: List[Any] = []
@@ -1845,7 +1985,7 @@ def _collect_slice_capsules(
     n = len(table)
 
     while idx < n:
-        s0, s1, p0, p1 = table[idx]
+        s0, s1, p0, p1, territory = table[idx]
         if s0 >= d_end:
             break
         if s1 <= d_start:
@@ -1860,9 +2000,18 @@ def _collect_slice_capsules(
         active_tip = q1
 
         if math.hypot(q1[0] - q0[0], q1[1] - q0[1]) < 0.05:
-            capsules.append(Point(q1).buffer(radius, quad_segs=6))
+            cap = Point(q1).buffer(radius, quad_segs=6)
         else:
-            capsules.append(LineString([q0, q1]).buffer(radius, quad_segs=6))
+            cap = LineString([q0, q1]).buffer(radius, quad_segs=6)
+
+        if territory is not None and not territory.is_empty:
+            try:
+                clipped = cap.intersection(territory)
+                if not clipped.is_empty:
+                    cap = clipped
+            except Exception:
+                pass
+        capsules.append(cap)
 
         if s1 <= d_end:
             idx += 1
@@ -1873,19 +2022,23 @@ def _collect_slice_capsules(
 
 
 def _make_circle_p1_path(radius: float) -> str:
-    """Return a smooth 4-arc cubic Bezier circle centered at (0, 0) in ASS \\p1 coords."""
-    r = max(1.0, float(radius))
-    k = r * 0.55228475
+    """
+    Return a smooth 4-arc cubic Bezier circle in non-negative [0, 2r] x [0, 2r]
+    ASS \\p1 coords centered at (r, r).
 
-    def fmt(v: float) -> str:
-        return f"{int(round(v))}"
-
+    Using non-negative coordinates ensures ASS \\an5\\pos(x, y) aligns the exact
+    geometric center of the halo & core onto (x, y) in both libass and VSFilter
+    (negative coordinates in [-r, +r] shift up-left by (-r, -r) under \\an5!).
+    """
+    r = max(1, int(round(radius)))
+    d = 2 * r
+    k = int(round(r * 0.55228475))
     return (
-        f"m {fmt(r)} 0 "
-        f"b {fmt(r)} {fmt(k)} {fmt(k)} {fmt(r)} 0 {fmt(r)} "
-        f"b {fmt(-k)} {fmt(r)} {fmt(-r)} {fmt(k)} {fmt(-r)} 0 "
-        f"b {fmt(-r)} {fmt(-k)} {fmt(-k)} {fmt(-r)} 0 {fmt(-r)} "
-        f"b {fmt(k)} {fmt(-r)} {fmt(r)} {fmt(-k)} {fmt(r)} 0"
+        f"m {d} {r} "
+        f"b {d} {r + k} {r + k} {d} {r} {d} "
+        f"b {r - k} {d} 0 {r + k} 0 {r} "
+        f"b 0 {r - k} {r - k} 0 {r} 0 "
+        f"b {r + k} 0 {d} {r - k} {d} {r}"
     )
 
 
@@ -2532,7 +2685,7 @@ def launch_gui() -> int:
             target = total_arc * apply_easing(pct, self.var_easing.get())
             last_pt: Optional[Tuple[float, float]] = None
 
-            for s0, s1, p0, p1 in table:
+            for s0, s1, p0, p1, _terr in table:
                 if s0 >= target:
                     break
                 frac = 1.0 if s1 <= target else max(0.0, min(1.0, (target - s0) / max(1e-6, s1 - s0)))

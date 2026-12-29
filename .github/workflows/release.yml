@@ -234,25 +234,53 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Install Python dependencies + PyInstaller
+      - name: Install Python dependencies + PyInstaller + Meson/Ninja
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pyinstaller
+          python -m pip install -r requirements.txt pyinstaller meson ninja
+
+      - name: Set up MSVC Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build FriBiDi DLL (enables Pillow libraqm/HarfBuzz on Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $fribidiRoot = Join-Path $env:RUNNER_TEMP "fribidi_build"
+          if (Test-Path $fribidiRoot) { Remove-Item -Recurse -Force $fribidiRoot }
+          New-Item -ItemType Directory -Force -Path $fribidiRoot | Out-Null
+
+          $tarUrl = "https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz"
+          $tarPath = Join-Path $fribidiRoot "fribidi-1.0.16.tar.xz"
+          Invoke-WebRequest -Uri $tarUrl -OutFile $tarPath
+          tar -xf $tarPath -C $fribidiRoot
+
+          $srcDir = Join-Path $fribidiRoot "fribidi-1.0.16"
+          $buildDir = Join-Path $fribidiRoot "build"
+          meson setup $buildDir $srcDir --buildtype=release -Ddocs=false -Dbin=false -Dtests=false
+          ninja -C $buildDir
+
+          $dll = Get-ChildItem -Path $buildDir -Recurse -Filter "fribidi*.dll" | Select-Object -First 1
+          if (-not $dll) {
+            throw "Failed to locate built fribidi*.dll under $buildDir"
+          }
+          $dllOutDir = Join-Path $env:RUNNER_TEMP "fribidi_dll"
+          New-Item -ItemType Directory -Force -Path $dllOutDir | Out-Null
+          $targetDll = Join-Path $dllOutDir "fribidi-0.dll"
+          Copy-Item -Force $dll.FullName $targetDll
+
+          # Also copy next to Python.exe to verify PIL detects raqm=True before bundling
+          $pyDir = Split-Path -Parent (python -c "import sys; print(sys.executable)")
+          Copy-Item -Force $targetDll (Join-Path $pyDir "fribidi-0.dll")
+
+          python -c "from PIL import features; ok = features.check('raqm'); print('Windows pre-build raqm:', ok); assert ok, 'Pillow failed to enable raqm with built fribidi-0.dll'"
+          "FRIBIDI_DLL=$targetDll" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build single-file Windows exe with PyInstaller (--noconsole)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $extraBins = @()
-          $sitePackages = python -c "import site; print(';'.join(site.getsitepackages()))"
-          foreach ($sp in $sitePackages.Split(';')) {
-            if (Test-Path $sp) {
-              Get-ChildItem -Path $sp -Recurse -Include "fribidi*.dll","libfribidi*.dll","harfbuzz*.dll","libharfbuzz*.dll","raqm*.dll","libraqm*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
-                $extraBins += "--add-binary"
-                $extraBins += "$($_.FullName);."
-              }
-            }
-          }
+          $extraBins = @("--add-binary", "$($env:FRIBIDI_DLL);.")
           Write-Host "Extra shaping DLLs: $($extraBins -join ' ')"
 
           pyinstaller --noconfirm --clean --onefile --noconsole `
@@ -320,7 +348,7 @@ jobs:
           if (-not (Test-Path $outPath)) {
             throw "Windows exe did not create output JSON at $outPath"
           }
-          python -c "import json; d=json.load(open(r'$outPath', encoding='utf-8')); assert d['ok'] is True, d; assert d['results'][0]['direction']=='rtl'; assert d['results'][1]['direction']=='ltr'; assert all(any('\\clip(' in e['text'] for e in r['events']) for r in d['results']); assert all(any('\\p1' in e['text'] for e in r['events']) for r in d['results']); print('Windows exe smoke test PASSED (raqm=' + str(d.get('raqm')) + ')')"
+          python -c "import json; d=json.load(open(r'$outPath', encoding='utf-8')); assert d['ok'] is True, d; assert d.get('raqm') is True, f'Expected raqm=True in Windows exe: {d}'; assert d['results'][0]['direction']=='rtl'; assert d['results'][1]['direction']=='ltr'; assert all(any('\\clip(' in e['text'] for e in r['events']) for r in d['results']); assert all(any('\\p1' in e['text'] for e in r['events']) for r in d['results']); print('Windows exe smoke test PASSED (raqm=True)')"
 
       - name: Package Windows zip
         shell: pwsh
