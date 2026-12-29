@@ -1,0 +1,387 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+      - '[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Dry-run version (e.g. 1.0.0 — builds & smoke-tests without publishing a Release)'
+        required: false
+        default: '0.0.0-dryrun'
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_name: ${{ steps.meta.outputs.release_name }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_tag_push: ${{ steps.meta.outputs.is_tag_push }}
+    steps:
+      - name: Compute version and release title
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            RAW_TAG="$REF_NAME"
+            if [[ ! "$RAW_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag '$RAW_TAG' does not match vX.X.X or X.X.X"
+              exit 1
+            fi
+            VERSION="${RAW_TAG#v}"
+            IS_TAG_PUSH="true"
+            TAG="$RAW_TAG"
+          else
+            RAW_VER="${INPUT_VERSION:-0.0.0-dryrun}"
+            VERSION="${RAW_VER#v}"
+            IS_TAG_PUSH="false"
+            TAG="v${VERSION}"
+          fi
+          RELEASE_NAME="Aegisub InkFlow v${VERSION}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "release_name=$RELEASE_NAME" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "is_tag_push=$IS_TAG_PUSH" >> "$GITHUB_OUTPUT"
+          echo "Prepared release: $RELEASE_NAME (tag=$TAG, publish=$IS_TAG_PUSH)"
+
+  test:
+    name: Run Tests (Python + LuaJIT)
+    runs-on: ubuntu-latest
+    needs: prepare
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install system test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y luajit ffmpeg fonts-hosny-amiri fonts-dejavu-core
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest
+
+      - name: Run pytest suite
+        run: pytest -v tests/test_inkflow.py
+
+      - name: Run LuaJIT wrapper tests
+        run: luajit tests/test_lua_wrapper.lua
+
+  build-linux:
+    name: Build Linux x64 Binary & Zip
+    runs-on: ubuntu-22.04
+    needs: [prepare, test]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install runtime & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libraqm0 libharfbuzz0b libfribidi0 \
+            python3-tk fonts-hosny-amiri fonts-dejavu-core zip
+
+      - name: Install Python dependencies + PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Build single-file Linux binary with PyInstaller
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA_BINS=()
+          for libname in libraqm.so libharfbuzz.so libfribidi.so; do
+            while IFS= read -r libpath; do
+              if [[ -n "$libpath" && -f "$libpath" ]]; then
+                EXTRA_BINS+=(--add-binary "${libpath}:.")
+                break
+              fi
+            done < <(ldconfig -p | awk -v n="$libname" '$1 ~ n {print $NF}')
+          done
+          echo "Bundled shaping libs: ${EXTRA_BINS[*]:-none}"
+
+          pyinstaller --noconfirm --clean --onefile \
+            --name ass_handwriting_reveal \
+            --collect-all PIL \
+            --collect-data arabic_reshaper \
+            --hidden-import PIL._tkinter_finder \
+            --hidden-import tkinter \
+            --hidden-import skimage.morphology \
+            --hidden-import shapely.geometry.polygon \
+            "${EXTRA_BINS[@]}" \
+            ass_handwriting_reveal.py
+
+          chmod +x dist/ass_handwriting_reveal
+
+      - name: Smoke-test Linux binary (Arabic + Latin)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMPDIR_SMOKE="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR_SMOKE"' EXIT
+          cat > "$TMPDIR_SMOKE/job.json" <<'EOF'
+          {
+            "play_res_x": 1280,
+            "play_res_y": 720,
+            "config": {
+              "direction": "Auto-Detect",
+              "brush_radius": 6.0,
+              "easing": "Ease-In-Out",
+              "end_hold_pct": 15.0,
+              "pen_tip_enabled": true,
+              "pen_tip_style": "2-Layer Glow (Halo + Core)",
+              "pen_tip_color": "#FFF8DC",
+              "pen_tip_glow_size": 8.0
+            },
+            "lines": [
+              {
+                "index": 1,
+                "layer": 0,
+                "start_ms": 0,
+                "end_ms": 1000,
+                "style_name": "Ar",
+                "text": "{\\an5\\pos(640,360)}بسم الله",
+                "style": { "name": "Ar", "fontname": "Amiri", "fontsize": 96, "alignment": 5, "outline": 2 }
+              },
+              {
+                "index": 2,
+                "layer": 0,
+                "start_ms": 1000,
+                "end_ms": 2000,
+                "style_name": "Lat",
+                "text": "{\\an5\\pos(640,360)}InkFlow",
+                "style": { "name": "Lat", "fontname": "DejaVu Sans", "fontsize": 84, "alignment": 5, "outline": 2 }
+              }
+            ]
+          }
+          EOF
+          ./dist/ass_handwriting_reveal --job-json "$TMPDIR_SMOKE/job.json" --out-json "$TMPDIR_SMOKE/out.json"
+          python - <<PY
+          import json
+          data = json.load(open("$TMPDIR_SMOKE/out.json", encoding="utf-8"))
+          assert data["ok"] is True, f"Worker failed: {data}"
+          assert data["raqm"] is True, f"Expected raqm=True in Linux binary: {data}"
+          assert data["results"][0]["direction"] == "rtl"
+          assert data["results"][1]["direction"] == "ltr"
+          for r in data["results"]:
+              texts = [e["text"] for e in r["events"]]
+              assert any("\\clip(" in t for t in texts), "Missing \\clip events"
+              assert any("\\p1" in t for t in texts), "Missing \\p1 pen-tip events"
+          print("Linux binary smoke test PASSED (raqm=True)")
+          PY
+
+      - name: Package Linux zip
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE="stage-linux"
+          ZIP_NAME="aegisub-inkflow-v${VERSION}-linux-x64.zip"
+          rm -rf "$STAGE" "$ZIP_NAME"
+          mkdir -p "$STAGE"
+          cp dist/ass_handwriting_reveal "$STAGE/"
+          chmod +x "$STAGE/ass_handwriting_reveal"
+          cp handwriting_reveal.lua README.md "$STAGE/"
+          (cd "$STAGE" && zip -9 "../$ZIP_NAME" ass_handwriting_reveal handwriting_reveal.lua README.md)
+          ls -lh "$ZIP_NAME"
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64-zip
+          path: aegisub-inkflow-v*-linux-x64.zip
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows x64 Exe & Zip
+    runs-on: windows-latest
+    needs: [prepare, test]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python dependencies + PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Build single-file Windows exe with PyInstaller (--noconsole)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $extraBins = @()
+          $sitePackages = python -c "import site; print(';'.join(site.getsitepackages()))"
+          foreach ($sp in $sitePackages.Split(';')) {
+            if (Test-Path $sp) {
+              Get-ChildItem -Path $sp -Recurse -Include "fribidi*.dll","libfribidi*.dll","harfbuzz*.dll","libharfbuzz*.dll","raqm*.dll","libraqm*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+                $extraBins += "--add-binary"
+                $extraBins += "$($_.FullName);."
+              }
+            }
+          }
+          Write-Host "Extra shaping DLLs: $($extraBins -join ' ')"
+
+          pyinstaller --noconfirm --clean --onefile --noconsole `
+            --name ass_handwriting_reveal `
+            --collect-all PIL `
+            --collect-data arabic_reshaper `
+            --hidden-import PIL._tkinter_finder `
+            --hidden-import tkinter `
+            --hidden-import skimage.morphology `
+            --hidden-import shapely.geometry.polygon `
+            @extraBins `
+            ass_handwriting_reveal.py
+
+      - name: Smoke-test Windows exe (Arabic + Latin)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "inkflow_smoke"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          $jobPath = Join-Path $tmpDir "job.json"
+          $outPath = Join-Path $tmpDir "out.json"
+          @'
+          {
+            "play_res_x": 1280,
+            "play_res_y": 720,
+            "config": {
+              "direction": "Auto-Detect",
+              "brush_radius": 6.0,
+              "easing": "Ease-In-Out",
+              "end_hold_pct": 15.0,
+              "pen_tip_enabled": true,
+              "pen_tip_style": "2-Layer Glow (Halo + Core)",
+              "pen_tip_color": "#FFF8DC",
+              "pen_tip_glow_size": 8.0
+            },
+            "lines": [
+              {
+                "index": 1,
+                "layer": 0,
+                "start_ms": 0,
+                "end_ms": 1000,
+                "style_name": "Ar",
+                "text": "{\\an5\\pos(640,360)}بسم الله",
+                "style": { "name": "Ar", "fontname": "Arial", "fontsize": 96, "alignment": 5, "outline": 2 }
+              },
+              {
+                "index": 2,
+                "layer": 0,
+                "start_ms": 1000,
+                "end_ms": 2000,
+                "style_name": "Lat",
+                "text": "{\\an5\\pos(640,360)}InkFlow",
+                "style": { "name": "Lat", "fontname": "Arial", "fontsize": 84, "alignment": 5, "outline": 2 }
+              }
+            ]
+          }
+          '@ | Set-Content -Path $jobPath -Encoding UTF8
+
+          $proc = Start-Process -FilePath ".\dist\ass_handwriting_reveal.exe" `
+            -ArgumentList "--job-json", "`"$jobPath`"", "--out-json", "`"$outPath`"" `
+            -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) {
+            throw "Windows exe exited with code $($proc.ExitCode)"
+          }
+          if (-not (Test-Path $outPath)) {
+            throw "Windows exe did not create output JSON at $outPath"
+          }
+          python -c "import json; d=json.load(open(r'$outPath', encoding='utf-8')); assert d['ok'] is True, d; assert d['results'][0]['direction']=='rtl'; assert d['results'][1]['direction']=='ltr'; assert all(any('\\clip(' in e['text'] for e in r['events']) for r in d['results']); assert all(any('\\p1' in e['text'] for e in r['events']) for r in d['results']); print('Windows exe smoke test PASSED (raqm=' + str(d.get('raqm')) + ')')"
+
+      - name: Package Windows zip
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "stage-windows"
+          $zipName = "aegisub-inkflow-v${env:VERSION}-windows-x64.zip"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          if (Test-Path $zipName) { Remove-Item -Force $zipName }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "dist\ass_handwriting_reveal.exe" $stage
+          Copy-Item "handwriting_reveal.lua" $stage
+          Copy-Item "README.md" $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipName -CompressionLevel Optimal
+          Get-Item $zipName | Select-Object Name, Length
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-zip
+          path: aegisub-inkflow-v*-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [prepare, build-linux, build-windows]
+    if: needs.prepare.outputs.is_tag_push == 'true'
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux release zip
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-x64-zip
+          path: release-assets
+
+      - name: Download Windows release zip
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-x64-zip
+          path: release-assets
+
+      - name: List release assets
+        run: ls -lh release-assets/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ needs.prepare.outputs.release_name }}
+          generate_release_notes: true
+          body: |
+            ### Quick Install
+
+            1. Download the zip for your platform:
+               - **Windows (x64):** `aegisub-inkflow-v${{ needs.prepare.outputs.version }}-windows-x64.zip`
+               - **Linux (x64):** `aegisub-inkflow-v${{ needs.prepare.outputs.version }}-linux-x64.zip`
+            2. Copy `handwriting_reveal.lua` into Aegisub's `automation/autoload/` folder.
+            3. Place `ass_handwriting_reveal.exe` (Windows) or `ass_handwriting_reveal` (Linux, `chmod +x` if needed) anywhere on your machine.
+            4. In Aegisub, run **Automation → InkFlow: Handwriting Reveal**, click **Browse...**, and select the extracted executable.
+          files: |
+            release-assets/*.zip

@@ -1084,6 +1084,16 @@ def resolve_font(font_name: str, bold: bool = False, italic: bool = False) -> Re
 # =============================================================================
 
 
+def _log_warn(msg: str) -> None:
+    """Write warning to stderr if available (safe under Windows --noconsole)."""
+    if sys.stderr is not None:
+        try:
+            sys.stderr.write(msg + "\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+
 def _shape_text_for_pillow(text: str, direction: str) -> Tuple[str, Dict[str, Any]]:
     """Return (display_text, draw_kwargs) using Raqm if available, else fallback."""
     global _WARNED_NO_RAQM
@@ -1094,19 +1104,17 @@ def _shape_text_for_pillow(text: str, direction: str) -> Tuple[str, Dict[str, An
     if direction == "rtl":
         if HAS_ARABIC_FALLBACK and arabic_reshaper is not None and bidi_get_display is not None:
             if not _WARNED_NO_RAQM:
-                print(
+                _log_warn(
                     "[inkflow] Warning: Pillow libraqm/HarfBuzz is unavailable; "
-                    "falling back to arabic-reshaper + python-bidi.",
-                    file=sys.stderr,
+                    "falling back to arabic-reshaper + python-bidi."
                 )
                 _WARNED_NO_RAQM = True
             reshaped = arabic_reshaper.reshape(text)
             return bidi_get_display(reshaped), {}
         if not _WARNED_NO_RAQM:
-            print(
+            _log_warn(
                 "[inkflow] Warning: libraqm is unavailable and arabic-reshaper/python-bidi "
-                "are not installed. Arabic text may not shape cursively.",
-                file=sys.stderr,
+                "are not installed. Arabic text may not shape cursively."
             )
             _WARNED_NO_RAQM = True
     return text, {}
@@ -2112,50 +2120,62 @@ def compile_line_events(
 
 def run_job_json(job_path: str, out_path: str) -> int:
     """Process an Aegisub UTF-8 JSON job file and write a UTF-8 JSON result file."""
-    job_data = json.loads(Path(job_path).read_text(encoding="utf-8"))
-    config = RevealConfig.from_dict(job_data.get("config"))
-    play_res_x = int(job_data.get("play_res_x", 1920))
-    play_res_y = int(job_data.get("play_res_y", 1080))
+    try:
+        job_data = json.loads(Path(job_path).read_text(encoding="utf-8"))
+        config = RevealConfig.from_dict(job_data.get("config"))
+        play_res_x = int(job_data.get("play_res_x", 1920))
+        play_res_y = int(job_data.get("play_res_y", 1080))
 
-    results: List[Dict[str, Any]] = []
-    for raw_line in job_data.get("lines", []):
-        style = StyleSpec.from_dict(raw_line.get("style", {}))
-        frames_raw = raw_line.get("frames")
-        frames = (
-            [FrameInterval(int(f["start_ms"]), int(f["end_ms"])) for f in frames_raw]
-            if isinstance(frames_raw, list) and frames_raw
-            else None
-        )
-        line_job = LineJob(
-            layer=int(raw_line.get("layer", 0)),
-            start_ms=int(raw_line.get("start_ms", 0)),
-            end_ms=int(raw_line.get("end_ms", 2000)),
-            style_name=str(raw_line.get("style_name", style.name)),
-            text=str(raw_line.get("text", "")),
-            style=style,
-            actor=str(raw_line.get("actor", "")),
-            margin_l=int(raw_line.get("margin_l", 0)),
-            margin_r=int(raw_line.get("margin_r", 0)),
-            margin_v=int(raw_line.get("margin_v", 0)),
-            effect=str(raw_line.get("effect", "")),
-            frames=frames,
-        )
-        events, preview = compile_line_events(line_job, config, play_res_x=play_res_x, play_res_y=play_res_y)
-        results.append(
-            {
-                "index": raw_line.get("index"),
-                "direction": preview.direction,
-                "events": [ev.to_dict() for ev in events],
-            }
-        )
+        results: List[Dict[str, Any]] = []
+        for raw_line in job_data.get("lines", []):
+            style = StyleSpec.from_dict(raw_line.get("style", {}))
+            frames_raw = raw_line.get("frames")
+            frames = (
+                [FrameInterval(int(f["start_ms"]), int(f["end_ms"])) for f in frames_raw]
+                if isinstance(frames_raw, list) and frames_raw
+                else None
+            )
+            line_job = LineJob(
+                layer=int(raw_line.get("layer", 0)),
+                start_ms=int(raw_line.get("start_ms", 0)),
+                end_ms=int(raw_line.get("end_ms", 2000)),
+                style_name=str(raw_line.get("style_name", style.name)),
+                text=str(raw_line.get("text", "")),
+                style=style,
+                actor=str(raw_line.get("actor", "")),
+                margin_l=int(raw_line.get("margin_l", 0)),
+                margin_r=int(raw_line.get("margin_r", 0)),
+                margin_v=int(raw_line.get("margin_v", 0)),
+                effect=str(raw_line.get("effect", "")),
+                frames=frames,
+            )
+            events, preview = compile_line_events(line_job, config, play_res_x=play_res_x, play_res_y=play_res_y)
+            results.append(
+                {
+                    "index": raw_line.get("index"),
+                    "direction": preview.direction,
+                    "events": [ev.to_dict() for ev in events],
+                }
+            )
 
-    payload = {
-        "ok": True,
-        "raqm": bool(pil_features.check("raqm")),
-        "results": results,
-    }
-    Path(out_path).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    return 0
+        payload = {
+            "ok": True,
+            "raqm": bool(pil_features.check("raqm")),
+            "results": results,
+        }
+        Path(out_path).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return 0
+    except Exception as exc:
+        err_payload = {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        try:
+            Path(out_path).write_text(json.dumps(err_payload, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+        _log_warn(f"[inkflow] Error: {err_payload['error']}")
+        return 1
 
 
 def run_batch_ass(
@@ -2639,11 +2659,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    effective_argv = list(sys.argv[1:]) if argv is None else list(argv)
     parser = build_arg_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(effective_argv)
 
     # No CLI args -> launch GUI
-    if len(sys.argv if argv is None else argv) == 0 or args.gui:
+    if len(effective_argv) == 0 or args.gui:
         return launch_gui()
 
     if args.job_json:

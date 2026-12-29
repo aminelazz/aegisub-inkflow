@@ -624,6 +624,57 @@ local function make_temp_path(suffix)
     return base .. suffix
 end
 
+local function is_python_script(path)
+    if not path or path == "" then return false end
+    return path:lower():match("%.pyw?$") ~= nil
+end
+
+local function build_worker_command(cfg, job_path, out_path, override_os)
+    local is_win = IS_WINDOWS
+    if override_os ~= nil then
+        is_win = (override_os == "windows")
+    end
+    local function q(s)
+        s = tostring(s or "")
+        if is_win then
+            return '"' .. s:gsub('"', '""') .. '"'
+        else
+            return "'" .. s:gsub("'", "'\\''") .. "'"
+        end
+    end
+
+    local use_python = is_python_script(cfg.script_path)
+    if is_win then
+        if use_python then
+            local py_exe = resolve_python_exe(cfg)
+            return '""' .. tostring(py_exe):gsub('"', '""') .. '" '
+                .. q(cfg.script_path)
+                .. ' --job-json ' .. q(job_path)
+                .. ' --out-json ' .. q(out_path)
+                .. ' 2>&1"'
+        else
+            return '""' .. tostring(cfg.script_path):gsub('"', '""') .. '" '
+                .. '--job-json ' .. q(job_path)
+                .. ' --out-json ' .. q(out_path)
+                .. ' 2>&1"'
+        end
+    else
+        if use_python then
+            local py_exe = resolve_python_exe(cfg)
+            return q(py_exe) .. " "
+                .. q(cfg.script_path)
+                .. " --job-json " .. q(job_path)
+                .. " --out-json " .. q(out_path)
+                .. " 2>&1"
+        else
+            return q(cfg.script_path)
+                .. " --job-json " .. q(job_path)
+                .. " --out-json " .. q(out_path)
+                .. " 2>&1"
+        end
+    end
+end
+
 local function run_python_worker(cfg, job_table)
     local job_path = make_temp_path("_inkflow_job.json")
     local out_path = make_temp_path("_inkflow_out.json")
@@ -635,21 +686,7 @@ local function run_python_worker(cfg, job_table)
     jf:write(json_encode(job_table))
     jf:close()
 
-    local py_exe = resolve_python_exe(cfg)
-    local cmd
-    if IS_WINDOWS then
-        cmd = '""' .. py_exe:gsub('"', '""') .. '" '
-            .. shell_quote(cfg.script_path)
-            .. ' --job-json ' .. shell_quote(job_path)
-            .. ' --out-json ' .. shell_quote(out_path)
-            .. ' 2>&1"'
-    else
-        cmd = shell_quote(py_exe) .. " "
-            .. shell_quote(cfg.script_path)
-            .. " --job-json " .. shell_quote(job_path)
-            .. " --out-json " .. shell_quote(out_path)
-            .. " 2>&1"
-    end
+    local cmd = build_worker_command(cfg, job_path, out_path)
 
     local pipe = io.popen(cmd, "r")
     local stdout_text = ""
@@ -669,12 +706,16 @@ local function run_python_worker(cfg, job_table)
     os.remove(out_path)
 
     if not out_json or out_json == "" then
-        return nil, "Python worker failed to produce output.\nCommand: " .. cmd .. "\nOutput:\n" .. stdout_text
+        return nil, "InkFlow worker failed to produce output.\nCommand: " .. cmd .. "\nOutput:\n" .. stdout_text
     end
 
     local decoded, derr = json_decode(out_json)
-    if derr or type(decoded) ~= "table" or not decoded.ok then
-        return nil, "Failed to parse Python worker JSON: " .. tostring(derr) .. "\nOutput:\n" .. stdout_text
+    if derr or type(decoded) ~= "table" then
+        return nil, "Failed to parse InkFlow worker JSON: " .. tostring(derr) .. "\nOutput:\n" .. stdout_text
+    end
+    if not decoded.ok then
+        local msg = tostring(decoded.error or "Unknown worker error")
+        return nil, "InkFlow worker error: " .. msg
     end
 
     return decoded, nil
@@ -686,7 +727,7 @@ end
 
 local function build_dialog_layout(cfg)
     return {
-        { class = "label", x = 0, y = 0, width = 1, height = 1, label = "Python Script:" },
+        { class = "label", x = 0, y = 0, width = 1, height = 1, label = "Script / Binary:" },
         { class = "edit", name = "script_path", x = 1, y = 0, width = 4, height = 1, value = cfg.script_path or "" },
 
         { class = "label", x = 0, y = 1, width = 1, height = 1, label = "Script Direction:" },
@@ -748,11 +789,14 @@ local function inkflow_macro(subs, sel)
 
         if btn == "Browse..." then
             local start_dir = (cfg.script_path ~= "" and dirname(cfg.script_path)) or ""
+            local filter = IS_WINDOWS
+                and "InkFlow Binary / Python (*.exe;*.py)|*.exe;*.py|Executables (*.exe)|*.exe|Python scripts (*.py)|*.py|All files (*.*)|*.*"
+                or "All files (*)|*|Python scripts (*.py)|*.py"
             local picked = aegisub.dialog.open(
-                "Select ass_handwriting_reveal.py",
+                "Select ass_handwriting_reveal binary or ass_handwriting_reveal.py",
                 start_dir,
                 "",
-                "Python scripts (*.py)|*.py|All files (*.*)|*.*",
+                filter,
                 false,
                 true
             )
@@ -767,7 +811,7 @@ local function inkflow_macro(subs, sel)
         elseif btn == "Apply" then
             save_config(cfg)
             if not cfg.script_path or cfg.script_path == "" or not file_exists(cfg.script_path) then
-                show_error("Please select a valid path to ass_handwriting_reveal.py using Browse...")
+                show_error("Please select a valid path to the ass_handwriting_reveal binary or ass_handwriting_reveal.py using Browse...")
                 -- Return to dialog so user can pick the file
             else
                 break
@@ -897,6 +941,9 @@ if _G.INKFLOW_TEST_MODE then
         extract_script_info = extract_script_info,
         get_frame_intervals = get_frame_intervals,
         resolve_python_exe = resolve_python_exe,
+        is_python_script = is_python_script,
+        build_worker_command = build_worker_command,
+        run_python_worker = run_python_worker,
         build_dialog_layout = build_dialog_layout,
         inkflow_macro = inkflow_macro,
     }

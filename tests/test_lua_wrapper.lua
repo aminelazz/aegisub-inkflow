@@ -287,6 +287,33 @@ local ok, test_err = pcall(function()
     assert(clip_lines >= 20, "Expected >=20 \\clip lines, got " .. clip_lines)
     assert(tip_lines >= 20, "Expected >=20 pen-tip \\p1 lines, got " .. tip_lines)
     print(string.format("[PASS] End-to-end Lua -> Python: %d total lines (%d clip, %d pen-tip, %d commented guides)", #subs2, clip_lines, tip_lines, commented_guides))
+
+    -- 7. Compiled executable detection & command building (Windows & Linux)
+    assert_eq(IF.is_python_script("/tmp/ass_handwriting_reveal.py"), true, ".py detected as script")
+    assert_eq(IF.is_python_script("C:\\Tools\\ass_handwriting_reveal.pyw"), true, ".pyw detected as script")
+    assert_eq(IF.is_python_script("C:\\Tools\\ass_handwriting_reveal.exe"), false, ".exe detected as binary")
+    assert_eq(IF.is_python_script("/opt/inkflow/ass_handwriting_reveal"), false, "Linux binary detected as binary")
+
+    local win_exe_cmd = IF.build_worker_command({ script_path = "C:\\Tools\\ass_handwriting_reveal.exe" }, "C:\\t\\in.json", "C:\\t\\out.json", "windows")
+    assert(not win_exe_cmd:match("python"), "Windows .exe command must not prepend python: " .. win_exe_cmd)
+    assert(win_exe_cmd:match('ass_handwriting_reveal%.exe'), "Windows .exe missing in cmd: " .. win_exe_cmd)
+
+    local win_py_cmd = IF.build_worker_command({ script_path = "C:\\Tools\\ass_handwriting_reveal.py", python_exe = "C:\\Py\\python.exe" }, "C:\\t\\in.json", "C:\\t\\out.json", "windows")
+    assert(win_py_cmd:match("python%.exe"), "Windows .py command must invoke python: " .. win_py_cmd)
+
+    local lin_bin_cmd = IF.build_worker_command({ script_path = "/opt/inkflow/ass_handwriting_reveal" }, "/tmp/in.json", "/tmp/out.json", "linux")
+    assert(not lin_bin_cmd:match("python"), "Linux binary command must not prepend python: " .. lin_bin_cmd)
+    assert(lin_bin_cmd:match("'/opt/inkflow/ass_handwriting_reveal'"), "Linux binary not quoted: " .. lin_bin_cmd)
+
+    local lin_py_cmd = IF.build_worker_command({ script_path = "/opt/inkflow/ass_handwriting_reveal.py", python_exe = "python3" }, "/tmp/in.json", "/tmp/out.json", "linux")
+    assert(lin_py_cmd:match("'python3'"), "Linux .py command must invoke python3: " .. lin_py_cmd)
+    print("[PASS] Executable detection & cross-platform command building")
+
+    -- 8. Structured JSON error propagation (for Windows --noconsole safety)
+    local bad_res, bad_err = IF.run_python_worker({ script_path = py_script }, { play_res_x = "not_a_number" })
+    assert(bad_res == nil and bad_err ~= nil, "Expected error on invalid job")
+    assert(bad_err:match("InkFlow worker error:"), "Expected structured worker error, got: " .. tostring(bad_err))
+    print("[PASS] Structured JSON worker error propagation")
 end)
 
 restore_cfg()

@@ -421,3 +421,34 @@ def test_ffmpeg_libass_visual_progression_arabic_and_latin(tmp_path: Path):
         fg_80 = rgb_80.max(axis=2) > 90
         cov_80 = int((ref_fg & fg_80).sum()) / max(1, int(ref_fg.sum()))
         assert cov_80 >= 0.65, f"{label} 80% clip alignment coverage too low: {cov_80:.2f}"
+
+
+# -----------------------------------------------------------------------------
+# Frozen / Windows --noconsole Safety Tests
+# -----------------------------------------------------------------------------
+
+
+def test_log_warn_handles_none_stderr(monkeypatch):
+    monkeypatch.setattr(sys, "stderr", None)
+    # Must not raise under Windows --noconsole where sys.stderr is None
+    inkflow._log_warn("test warning message")
+
+
+def test_run_job_json_writes_structured_error(tmp_path: Path):
+    bad_job = tmp_path / "bad_job.json"
+    out_p = tmp_path / "err_out.json"
+    bad_job.write_text("{not valid json", encoding="utf-8")
+
+    rc = inkflow.run_job_json(str(bad_job), str(out_p))
+    assert rc == 1
+    payload = json.loads(out_p.read_text(encoding="utf-8"))
+    assert payload["ok"] is False
+    assert "JSONDecodeError" in payload["error"]
+
+
+def test_main_no_args_routes_to_gui(monkeypatch):
+    called = []
+    monkeypatch.setattr(inkflow, "launch_gui", lambda: (called.append(True) or 0))
+    assert inkflow.main([]) == 0
+    assert called == [True]
+
