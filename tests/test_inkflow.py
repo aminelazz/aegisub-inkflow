@@ -525,3 +525,79 @@ def test_voronoi_mask_prevents_neighbour_syllable_bleed(tmp_path: Path):
     assert all(seg.territory is not None and not seg.territory.is_empty for seg in pd.segments)
 
 
+# -----------------------------------------------------------------------------
+# Multi-Name Font Extraction, Scoring & Resolved Font Diagnostics
+# -----------------------------------------------------------------------------
+
+
+def test_read_font_metrics_and_names_returns_variants():
+    amiri = inkflow.resolve_font("Amiri")
+    fam, all_names, upem, asc, desc, _b, _it = inkflow._read_font_metrics_and_names(amiri.path, amiri.index)
+    assert "amiri" in fam.lower()
+    assert upem > 0 and (asc + desc) > 0
+    norms = {inkflow._normalize_family(n) for n in all_names}
+    assert "amiri" in norms
+    assert len(all_names) >= 2
+
+
+def test_score_font_candidate_accuracy():
+    t_bold = inkflow._normalize_family("Amiri Bold")
+    s_exact = inkflow._score_font_candidate(t_bold, ["Amiri", "Amiri Bold"], True, False, True, False, 700)
+    s_reg = inkflow._score_font_candidate(t_bold, ["Amiri", "Amiri Regular"], False, False, True, False, 400)
+    s_bad = inkflow._score_font_candidate(t_bold, ["Arial", "Arial Bold"], True, False, True, False, 700)
+    assert s_exact > s_reg
+    assert s_bad < 0
+
+    # Regular weight preference when bold is not requested
+    t_fam = inkflow._normalize_family("Amiri")
+    s_reg_pref = inkflow._score_font_candidate(t_fam, ["Amiri"], False, False, False, False, 400)
+    s_bold_non = inkflow._score_font_candidate(t_fam, ["Amiri"], True, False, False, False, 700)
+    assert s_reg_pref > s_bold_non
+
+    # Arabic Unicode font name match
+    t_ar = inkflow._normalize_family("خط عربي")
+    assert inkflow._score_font_candidate(t_ar, ["خط عربي"], False, False, False, False, 400) >= 100
+
+
+def test_run_job_json_reports_resolved_font(tmp_path: Path):
+    job_p = tmp_path / "job.json"
+    out_p = tmp_path / "out.json"
+    job_p.write_text(
+        json.dumps(
+            {
+                "play_res_x": 1280,
+                "play_res_y": 720,
+                "config": {"direction": "Auto-Detect", "brush_radius": 6.0, "pen_tip_enabled": False},
+                "lines": [
+                    {
+                        "index": 1,
+                        "layer": 0,
+                        "start_ms": 0,
+                        "end_ms": 500,
+                        "style_name": "Ar",
+                        "text": r"{\an5\pos(640,360)}بسم الله",
+                        "style": {"name": "Ar", "fontname": "Amiri", "fontsize": 96, "alignment": 5, "outline": 2},
+                    },
+                    {
+                        "index": 2,
+                        "layer": 0,
+                        "start_ms": 500,
+                        "end_ms": 1000,
+                        "style_name": "Lat",
+                        "text": r"{\an5\pos(640,360)}InkFlow",
+                        "style": {"name": "Lat", "fontname": "DejaVu Sans", "fontsize": 84, "alignment": 5, "outline": 2},
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    assert inkflow.run_job_json(str(job_p), str(out_p)) == 0
+    res = json.loads(out_p.read_text(encoding="utf-8"))
+    assert res["ok"] is True
+    assert "amiri" in res["results"][0]["resolved_font"].lower()
+    assert "dejavu" in res["results"][1]["resolved_font"].lower()
+
+
+

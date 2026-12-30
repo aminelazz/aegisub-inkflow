@@ -140,7 +140,9 @@ CLIP_TAG_RE = re.compile(r"\\i?clip\([^)]*\)")
 
 _WARNED_NO_RAQM = False
 _FONT_CACHE: Dict[Tuple[str, bool, bool], "ResolvedFont"] = {}
-_SYSTEM_FONT_INDEX: Optional[List[Tuple[str, int, str, str, bool, bool]]] = None
+_SYSTEM_FONT_INDEX: Optional[List[Tuple[str, int, Tuple[str, ...], str, bool, bool]]] = None
+_WINDOWS_GDI_ENUM_CACHE: Optional[List[Any]] = None
+_WINDOWS_DWRITE_FILES_CACHE: Optional[List[Tuple[str, int]]] = None
 
 
 # =============================================================================
@@ -369,6 +371,8 @@ class RevealPreviewData:
     canvas_origin_ass: Tuple[float, float]
     canvas_ss: int
     bbox_ass: Tuple[float, float, float, float]
+    resolved_font: str = ""
+    resolved_font_path: str = ""
 
 
 # =============================================================================
@@ -827,10 +831,18 @@ def _normalize_family(name: str) -> str:
     return re.sub(r"[\s_\-]+", "", name.strip().lower())
 
 
-def _read_font_metrics(path: str, index: int = 0) -> Tuple[str, int, int, int, bool, bool]:
-    """Return (family, upem, win_ascent, win_descent, bold, italic)."""
+def _read_font_metrics_and_names(
+    path: str, index: int = 0
+) -> Tuple[str, List[str], int, int, int, bool, bool]:
+    """
+    Return (primary_family, all_names, upem, win_ascent, win_descent, bold, italic).
+    Collects all decoded TrueType/OpenType name table entries for Name IDs 1, 4, 6, 16
+    (plus 16+17 and 1+2 combinations) across all platforms/languages so localized or
+    typographic font names match reliably.
+    """
+    stem = Path(path).stem
     if not HAS_FONTTOOLS:
-        return (Path(path).stem, 1000, 800, 200, False, False)
+        return (stem, [stem], 1000, 800, 200, False, False)
 
     try:
         if path.lower().endswith(".ttc"):
@@ -862,7 +874,21 @@ def _read_font_metrics(path: str, index: int = 0) -> Tuple[str, int, int, int, b
                 win_asc = int(upem * 0.8)
                 win_desc = int(upem * 0.2)
 
-            family = Path(path).stem
+            family = stem
+            all_names: List[str] = []
+            seen_norm: set[str] = set()
+
+            def _add_name(val: Any) -> None:
+                if not val:
+                    return
+                s = str(val).strip()
+                if not s:
+                    return
+                n = _normalize_family(s)
+                if n and n not in seen_norm:
+                    seen_norm.add(n)
+                    all_names.append(s)
+
             if "name" in tt:
                 name_tbl = tt["name"]
                 for nid in (16, 1, 4):
@@ -870,9 +896,88 @@ def _read_font_metrics(path: str, index: int = 0) -> Tuple[str, int, int, int, b
                     if rec:
                         family = str(rec).strip()
                         break
-            return (family, upem, win_asc, win_desc, bold, italic)
+
+                by_lang: Dict[Tuple[int, int, int], Dict[int, str]] = {}
+                for rec in name_tbl.names:
+                    if rec.nameID not in (1, 2, 4, 6, 16, 17):
+                        continue
+                    try:
+                        decoded = rec.toUnicode().strip()
+                    except Exception:
+                        continue
+                    if not decoded:
+                        continue
+                    if rec.nameID in (1, 4, 6, 16):
+                        _add_name(decoded)
+                    lang_key = (rec.platformID, rec.platEncID, rec.langID)
+                    by_lang.setdefault(lang_key, {})[rec.nameID] = decoded
+
+                for grp in by_lang.values():
+                    if 16 in grp and 17 in grp:
+                        _add_name(f"{grp[16]} {grp[17]}")
+                    if 1 in grp and 2 in grp:
+                        _add_name(f"{grp[1]} {grp[2]}")
+
+            _add_name(stem)
+            return (family, all_names, upem, win_asc, win_desc, bold, italic)
     except Exception:
-        return (Path(path).stem, 1000, 800, 200, False, False)
+        return (stem, [stem], 1000, 800, 200, False, False)
+
+
+def _read_font_metrics(path: str, index: int = 0) -> Tuple[str, int, int, int, bool, bool]:
+    """Return (family, upem, win_ascent, win_descent, bold, italic)."""
+    family, _names, upem, win_asc, win_desc, bold, italic = _read_font_metrics_and_names(path, index)
+    return (family, upem, win_asc, win_desc, bold, italic)
+
+
+def _score_font_candidate(
+    target_norm: str,
+    candidate_names: Sequence[str],
+    cand_bold: bool,
+    cand_italic: bool,
+    want_bold: bool,
+    want_italic: bool,
+    cand_weight: Optional[int] = None,
+) -> int:
+    """
+    Score a candidate font against a normalized target name + bold/italic intent.
+    Returns >= 100 for exact matches, 35..55 for substring matches, or -100 if unrelated.
+    """
+    if not target_norm:
+        return -100
+
+    best_base = -100
+    exact_match = False
+    for raw_name in candidate_names:
+        cn = _normalize_family(raw_name)
+        if not cn:
+            continue
+        if cn == target_norm:
+            best_base = 100
+            exact_match = True
+            break
+        if target_norm in cn:
+            score = 55 - abs(len(cn) - len(target_norm))
+            if score > best_base:
+                best_base = score
+        elif cn in target_norm:
+            score = 35 - abs(len(cn) - len(target_norm))
+            if score > best_base:
+                best_base = score
+
+    if best_base < 0:
+        return -100
+
+    bonus = 0
+    if cand_bold == want_bold:
+        bonus += 12
+    if cand_italic == want_italic:
+        bonus += 12
+    if not want_bold and cand_weight is not None and 350 <= cand_weight <= 450:
+        bonus += 4
+    if exact_match and cand_bold == want_bold and cand_italic == want_italic:
+        bonus += 6
+    return best_base + bonus
 
 
 def _iter_font_dirs() -> List[Path]:
@@ -904,13 +1009,13 @@ def _iter_font_dirs() -> List[Path]:
     return [d for d in dirs if d.exists()]
 
 
-def _build_system_font_index() -> List[Tuple[str, int, str, str, bool, bool]]:
-    """Index (path, index, family_norm, family_raw, bold, italic) across OS font dirs."""
+def _build_system_font_index() -> List[Tuple[str, int, Tuple[str, ...], str, bool, bool]]:
+    """Index (path, index, all_names_tuple, family_raw, bold, italic) across OS font dirs."""
     global _SYSTEM_FONT_INDEX
     if _SYSTEM_FONT_INDEX is not None:
         return _SYSTEM_FONT_INDEX
 
-    entries: List[Tuple[str, int, str, str, bool, bool]] = []
+    entries: List[Tuple[str, int, Tuple[str, ...], str, bool, bool]] = []
     exts = {".ttf", ".otf", ".ttc"}
     seen_paths = set()
 
@@ -931,11 +1036,11 @@ def _build_system_font_index() -> List[Tuple[str, int, str, str, bool, bool]]:
                     except Exception:
                         count = 1
                     for idx in range(count):
-                        fam, _u, _a, _d, b, it = _read_font_metrics(fpath, idx)
-                        entries.append((fpath, idx, _normalize_family(fam), fam, b, it))
+                        fam, all_names, _u, _a, _d, b, it = _read_font_metrics_and_names(fpath, idx)
+                        entries.append((fpath, idx, tuple(all_names), fam, b, it))
                 else:
-                    fam, _u, _a, _d, b, it = _read_font_metrics(fpath, 0)
-                    entries.append((fpath, 0, _normalize_family(fam), fam, b, it))
+                    fam, all_names, _u, _a, _d, b, it = _read_font_metrics_and_names(fpath, 0)
+                    entries.append((fpath, 0, tuple(all_names), fam, b, it))
 
     _SYSTEM_FONT_INDEX = entries
     return entries
@@ -982,6 +1087,346 @@ def _try_fc_match(font_name: str, bold: bool = False, italic: bool = False) -> O
             bold=b,
             italic=it,
         )
+    except Exception:
+        return None
+
+
+def _windows_dwrite_collect_local_files() -> List[Tuple[str, int]]:
+    """
+    Enumerate (file_path, face_index) for all local font files visible to DirectWrite
+    using pure ctypes COM calls (no comtypes dependency).
+    """
+    global _WINDOWS_DWRITE_FILES_CACHE
+    if _WINDOWS_DWRITE_FILES_CACHE is not None:
+        return _WINDOWS_DWRITE_FILES_CACHE
+
+    files_out: List[Tuple[str, int]] = []
+    if platform.system() != "Windows":
+        _WINDOWS_DWRITE_FILES_CACHE = files_out
+        return files_out
+
+    try:
+        import ctypes
+        from ctypes import POINTER, byref, c_byte, c_uint32, c_void_p, cast, create_unicode_buffer, wintypes
+
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", c_byte * 8),
+            ]
+
+        def _make_guid(s: str) -> GUID:
+            import uuid
+
+            u = uuid.UUID(s)
+            b = u.bytes_le
+            return GUID.from_buffer_copy(b)
+
+        def _com_call(obj_ptr: c_void_p, vtbl_index: int, restype: Any, argtypes: List[Any], *args: Any) -> Any:
+            vtbl = cast(obj_ptr, POINTER(POINTER(c_void_p))).contents
+            fn_type = ctypes.WINFUNCTYPE(restype, c_void_p, *argtypes)
+            fn = fn_type(vtbl[vtbl_index])
+            return fn(obj_ptr, *args)
+
+        def _release(obj_ptr: Optional[c_void_p]) -> None:
+            if obj_ptr and obj_ptr.value:
+                try:
+                    _com_call(obj_ptr, 2, c_uint32, [])
+                except Exception:
+                    pass
+
+        dwrite = ctypes.windll.dwrite
+        dwrite.DWriteCreateFactory.argtypes = [c_uint32, POINTER(GUID), POINTER(c_void_p)]
+        dwrite.DWriteCreateFactory.restype = ctypes.c_long
+
+        iid_factory = _make_guid("b859ee5a-d838-4b5b-a2e8-1adc7d93db48")
+        iid_local_loader = _make_guid("b2d9f3ec-c9fe-4a11-a2ec-d86208f7c0a2")
+
+        factory = c_void_p()
+        # DWRITE_FACTORY_TYPE_ISOLATED = 1 (sees newly added fonts immediately)
+        hr = dwrite.DWriteCreateFactory(1, byref(iid_factory), byref(factory))
+        if hr != 0 or not factory.value:
+            _WINDOWS_DWRITE_FILES_CACHE = files_out
+            return files_out
+
+        seen: set[Tuple[str, int]] = set()
+        collection = c_void_p()
+        try:
+            # IDWriteFactory::GetSystemFontCollection (slot 3), checkForUpdates = True
+            hr = _com_call(factory, 3, ctypes.c_long, [POINTER(c_void_p), wintypes.BOOL], byref(collection), True)
+            if hr != 0 or not collection.value:
+                return files_out
+
+            # IDWriteFontCollection::GetFontFamilyCount (slot 3)
+            fam_count = _com_call(collection, 3, c_uint32, [])
+            for fi in range(fam_count):
+                family = c_void_p()
+                # IDWriteFontCollection::GetFontFamily (slot 4)
+                if _com_call(collection, 4, ctypes.c_long, [c_uint32, POINTER(c_void_p)], fi, byref(family)) != 0:
+                    continue
+                try:
+                    # IDWriteFontList::GetFontCount (slot 4)
+                    font_count = _com_call(family, 4, c_uint32, [])
+                    for j in range(font_count):
+                        font = c_void_p()
+                        # IDWriteFontList::GetFont (slot 5)
+                        if _com_call(family, 5, ctypes.c_long, [c_uint32, POINTER(c_void_p)], j, byref(font)) != 0:
+                            continue
+                        try:
+                            face = c_void_p()
+                            # IDWriteFont::CreateFontFace (slot 13)
+                            if _com_call(font, 13, ctypes.c_long, [POINTER(c_void_p)], byref(face)) != 0:
+                                continue
+                            try:
+                                # IDWriteFontFace::GetIndex (slot 5)
+                                face_idx = int(_com_call(face, 5, c_uint32, []))
+                                # IDWriteFontFace::GetFiles (slot 4)
+                                num_files = c_uint32(0)
+                                _com_call(face, 4, ctypes.c_long, [POINTER(c_uint32), POINTER(c_void_p)], byref(num_files), None)
+                                if num_files.value < 1:
+                                    continue
+                                file_arr = (c_void_p * num_files.value)()
+                                if _com_call(face, 4, ctypes.c_long, [POINTER(c_uint32), POINTER(c_void_p)], byref(num_files), file_arr) != 0:
+                                    continue
+                                for k in range(num_files.value):
+                                    ff = c_void_p(file_arr[k])
+                                    try:
+                                        loader = c_void_p()
+                                        # IDWriteFontFile::GetLoader (slot 4)
+                                        if _com_call(ff, 4, ctypes.c_long, [POINTER(c_void_p)], byref(loader)) != 0:
+                                            continue
+                                        try:
+                                            local_loader = c_void_p()
+                                            # IUnknown::QueryInterface (slot 0)
+                                            if _com_call(loader, 0, ctypes.c_long, [POINTER(GUID), POINTER(c_void_p)], byref(iid_local_loader), byref(local_loader)) != 0:
+                                                continue
+                                            try:
+                                                ref_key = c_void_p()
+                                                ref_key_size = c_uint32(0)
+                                                # IDWriteFontFile::GetReferenceKey (slot 3)
+                                                if _com_call(ff, 3, ctypes.c_long, [POINTER(c_void_p), POINTER(c_uint32)], byref(ref_key), byref(ref_key_size)) != 0:
+                                                    continue
+                                                path_len = c_uint32(0)
+                                                # IDWriteLocalFontFileLoader::GetFilePathLengthFromKey (slot 4)
+                                                if _com_call(local_loader, 4, ctypes.c_long, [c_void_p, c_uint32, POINTER(c_uint32)], ref_key, ref_key_size, byref(path_len)) != 0:
+                                                    continue
+                                                buf = create_unicode_buffer(path_len.value + 1)
+                                                # IDWriteLocalFontFileLoader::GetFilePathFromKey (slot 5)
+                                                if _com_call(local_loader, 5, ctypes.c_long, [c_void_p, c_uint32, wintypes.LPWSTR, c_uint32], ref_key, ref_key_size, buf, path_len.value + 1) == 0:
+                                                    fp = buf.value
+                                                    key_pair = (fp, face_idx)
+                                                    if fp and key_pair not in seen and os.path.isfile(fp):
+                                                        seen.add(key_pair)
+                                                        files_out.append(key_pair)
+                                            finally:
+                                                _release(local_loader)
+                                        finally:
+                                            _release(loader)
+                                    finally:
+                                        _release(ff)
+                            finally:
+                                _release(face)
+                        finally:
+                            _release(font)
+                finally:
+                    _release(family)
+        finally:
+            _release(collection)
+            _release(factory)
+    except Exception:
+        pass
+
+    _WINDOWS_DWRITE_FILES_CACHE = files_out
+    return files_out
+
+
+def _try_windows_directwrite_font(font_name: str, bold: bool = False, italic: bool = False) -> Optional[ResolvedFont]:
+    if platform.system() != "Windows":
+        return None
+    target_norm = _normalize_family(font_name)
+    if not target_norm:
+        return None
+
+    best_score = -1
+    best_match: Optional[Tuple[str, int, str, int, int, int, bool, bool]] = None
+    for fpath, idx in _windows_dwrite_collect_local_files():
+        fam, all_names, upem, asc, desc, b, it = _read_font_metrics_and_names(fpath, idx)
+        score = _score_font_candidate(target_norm, all_names, b, it, bold, italic)
+        if score >= 45 and score > best_score:
+            best_score = score
+            best_match = (fpath, idx, fam, upem, asc, desc, b, it)
+
+    if best_match is not None:
+        fpath, idx, fam, upem, asc, desc, b, it = best_match
+        return ResolvedFont(fpath, idx, fam, upem, asc, desc, b, it)
+    return None
+
+
+def _try_windows_gdi_session_font(font_name: str, bold: bool = False, italic: bool = False) -> Optional[ResolvedFont]:
+    """
+    Resolve ANY font currently loaded in the Windows GDI session — including fonts
+    temporarily activated by NexusFont / FontBase / MainType via AddFontResourceW()
+    that are NOT in C:\\Windows\\Fonts or the Registry.
+
+    Extracts the standalone SFNT bytes via GetFontData(hdc, 0, 0, ...) into a
+    content-hashed cache file so Pillow & fontTools can load it directly.
+    """
+    if platform.system() != "Windows":
+        return None
+    target_norm = _normalize_family(font_name)
+    if not target_norm:
+        return None
+
+    global _WINDOWS_GDI_ENUM_CACHE
+    try:
+        import ctypes
+        from ctypes import POINTER, byref, c_int, c_long, c_ubyte, c_uint32, c_void_p, wintypes
+        import hashlib
+
+        LF_FACESIZE = 32
+        LF_FULLFACESIZE = 64
+        DEFAULT_CHARSET = 1
+        GDI_ERROR = 0xFFFFFFFF
+
+        class LOGFONTW(ctypes.Structure):
+            _fields_ = [
+                ("lfHeight", c_long),
+                ("lfWidth", c_long),
+                ("lfEscapement", c_long),
+                ("lfOrientation", c_long),
+                ("lfWeight", c_long),
+                ("lfItalic", c_ubyte),
+                ("lfUnderline", c_ubyte),
+                ("lfStrikeOut", c_ubyte),
+                ("lfCharSet", c_ubyte),
+                ("lfOutPrecision", c_ubyte),
+                ("lfClipPrecision", c_ubyte),
+                ("lfQuality", c_ubyte),
+                ("lfPitchAndFamily", c_ubyte),
+                ("lfFaceName", wintypes.WCHAR * LF_FACESIZE),
+            ]
+
+        class ENUMLOGFONTEXW(ctypes.Structure):
+            _fields_ = [
+                ("elfLogFont", LOGFONTW),
+                ("elfFullName", wintypes.WCHAR * LF_FULLFACESIZE),
+                ("elfStyle", wintypes.WCHAR * LF_FACESIZE),
+                ("elfScript", wintypes.WCHAR * LF_FACESIZE),
+            ]
+
+        gdi32 = ctypes.windll.gdi32
+        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        gdi32.CreateCompatibleDC.restype = wintypes.HDC
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+        gdi32.DeleteDC.restype = wintypes.BOOL
+        gdi32.CreateFontIndirectW.argtypes = [POINTER(LOGFONTW)]
+        gdi32.CreateFontIndirectW.restype = wintypes.HFONT
+        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        gdi32.SelectObject.restype = wintypes.HGDIOBJ
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+        gdi32.GetTextFaceW.argtypes = [wintypes.HDC, c_int, wintypes.LPWSTR]
+        gdi32.GetTextFaceW.restype = c_int
+        gdi32.GetFontData.argtypes = [wintypes.HDC, c_uint32, c_uint32, c_void_p, c_uint32]
+        gdi32.GetFontData.restype = c_uint32
+
+        ENUM_PROC = ctypes.WINFUNCTYPE(c_int, POINTER(ENUMLOGFONTEXW), c_void_p, c_uint32, c_void_p)
+        gdi32.EnumFontFamiliesExW.argtypes = [wintypes.HDC, POINTER(LOGFONTW), ENUM_PROC, c_void_p, c_uint32]
+        gdi32.EnumFontFamiliesExW.restype = c_int
+
+        hdc = gdi32.CreateCompatibleDC(None)
+        if not hdc:
+            return None
+        try:
+            if _WINDOWS_GDI_ENUM_CACHE is None:
+                collected: List[Tuple[LOGFONTW, str, str, str]] = []
+
+                def _cb(lpelfe: Any, _lpntme: Any, _font_type: int, _lparam: Any) -> int:
+                    elf = lpelfe.contents
+                    lf_copy = LOGFONTW()
+                    ctypes.memmove(byref(lf_copy), byref(elf.elfLogFont), ctypes.sizeof(LOGFONTW))
+                    collected.append((lf_copy, elf.elfFullName, elf.elfLogFont.lfFaceName, elf.elfStyle))
+                    return 1
+
+                cb_obj = ENUM_PROC(_cb)
+                lf_query = LOGFONTW()
+                lf_query.lfCharSet = DEFAULT_CHARSET
+                lf_query.lfFaceName = ""
+                gdi32.EnumFontFamiliesExW(hdc, byref(lf_query), cb_obj, None, 0)
+                _WINDOWS_GDI_ENUM_CACHE = collected
+
+            best_score = -1
+            best_item: Optional[Tuple[LOGFONTW, str, str, str]] = None
+            for item in _WINDOWS_GDI_ENUM_CACHE:
+                lf_entry, full_name, face_name, style_name = item
+                cand_bold = int(lf_entry.lfWeight) >= 600
+                cand_italic = bool(lf_entry.lfItalic)
+                cand_names = [full_name, face_name, f"{face_name} {style_name}".strip()]
+                score = _score_font_candidate(
+                    target_norm,
+                    cand_names,
+                    cand_bold,
+                    cand_italic,
+                    bold,
+                    italic,
+                    cand_weight=int(lf_entry.lfWeight),
+                )
+                if score >= 45 and score > best_score:
+                    best_score = score
+                    best_item = item
+
+            if best_item is None:
+                return None
+
+            sel_lf = LOGFONTW()
+            ctypes.memmove(byref(sel_lf), byref(best_item[0]), ctypes.sizeof(LOGFONTW))
+            sel_lf.lfHeight = 0
+            sel_lf.lfWidth = 0
+            hfont = gdi32.CreateFontIndirectW(byref(sel_lf))
+            if not hfont:
+                return None
+            old_obj = gdi32.SelectObject(hdc, hfont)
+            try:
+                face_buf = ctypes.create_unicode_buffer(128)
+                gdi32.GetTextFaceW(hdc, 128, face_buf)
+                # dwTable = 0 retrieves the entire SFNT font file bytes
+                size = int(gdi32.GetFontData(hdc, 0, 0, None, 0))
+                if size == 0 or size == GDI_ERROR:
+                    return None
+                raw_buf = (c_ubyte * size)()
+                got = int(gdi32.GetFontData(hdc, 0, 0, raw_buf, size))
+                if got != size:
+                    return None
+                font_bytes = bytes(raw_buf)
+            finally:
+                gdi32.SelectObject(hdc, old_obj)
+                gdi32.DeleteObject(hfont)
+
+            ext = ".otf" if font_bytes[:4] == b"OTTO" else ".ttf"
+            digest = hashlib.sha256(font_bytes).hexdigest()[:16]
+            cache_dir = Path(tempfile.gettempdir()) / "inkflow_gdi_fonts"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_path = cache_dir / f"{digest}{ext}"
+            if not (cache_path.is_file() and cache_path.stat().st_size == len(font_bytes)):
+                tmp_path = cache_dir / f"{digest}.{os.getpid()}.tmp"
+                tmp_path.write_bytes(font_bytes)
+                os.replace(tmp_path, cache_path)
+
+            fam_real, upem, win_asc, win_desc, b, it = _read_font_metrics(str(cache_path), 0)
+            return ResolvedFont(
+                path=str(cache_path),
+                index=0,
+                family=fam_real,
+                upem=upem,
+                win_ascent=win_asc,
+                win_descent=win_desc,
+                bold=b,
+                italic=it,
+            )
+        finally:
+            gdi32.DeleteDC(hdc)
     except Exception:
         return None
 
@@ -1044,7 +1489,7 @@ def _try_windows_registry(font_name: str, bold: bool = False, italic: bool = Fal
 
 
 def resolve_font(font_name: str, bold: bool = False, italic: bool = False) -> ResolvedFont:
-    """Resolve font name to a system font file with libass-calibrated metrics."""
+    """Resolve font name to a system or live-session font file (supports NexusFont/AddFontResourceW)."""
     # Allow direct file path
     if font_name and os.path.isfile(font_name):
         fam, upem, asc, desc, b, it = _read_font_metrics(font_name, 0)
@@ -1060,59 +1505,59 @@ def resolve_font(font_name: str, bold: bool = False, italic: bool = False) -> Re
         _FONT_CACHE[key] = rf
         return rf
 
-    # 2. Windows registry
+    # 2. Windows live DirectWrite collection (fast direct disk path)
+    rf = _try_windows_directwrite_font(font_name, bold, italic)
+    if rf is not None:
+        _FONT_CACHE[key] = rf
+        return rf
+
+    # 3. Windows live GDI session (catches NexusFont / AddFontResourceW fonts even if not in Registry)
+    rf = _try_windows_gdi_session_font(font_name, bold, italic)
+    if rf is not None:
+        _FONT_CACHE[key] = rf
+        return rf
+
+    # 4. Windows Registry
     rf = _try_windows_registry(font_name, bold, italic)
     if rf is not None:
         _FONT_CACHE[key] = rf
         return rf
 
-    # 3. Scan system font directories via fontTools
+    # 5. Scan system font directories via fontTools using all name table variants
     target_norm = _normalize_family(font_name)
-    best_score = -999
-    best_entry: Optional[Tuple[str, int, str, str, bool, bool]] = None
+    best_score = -1
+    best_entry: Optional[Tuple[str, int, Tuple[str, ...], str, bool, bool]] = None
     for entry in _build_system_font_index():
-        _fp, _idx, fam_norm, _fam_raw, b, it = entry
-        if not target_norm:
-            continue
-        score = -100
-        if fam_norm == target_norm:
-            score = 100
-        elif target_norm in fam_norm:
-            score = 60 - abs(len(fam_norm) - len(target_norm))
-        elif fam_norm in target_norm:
-            score = 30 - abs(len(fam_norm) - len(target_norm))
-        else:
-            continue
-        if b == bold:
-            score += 10
-        if it == italic:
-            score += 10
-        if score > best_score:
+        _fp, _idx, all_names, _fam_raw, b, it = entry
+        score = _score_font_candidate(target_norm, all_names, b, it, bold, italic)
+        if score >= 35 and score > best_score:
             best_score = score
             best_entry = entry
 
     if best_entry is not None:
-        fpath, idx, _fn, fam_raw, b, it = best_entry
+        fpath, idx, _names, fam_raw, b, it = best_entry
         fam_real, upem, asc, desc, b2, it2 = _read_font_metrics(fpath, idx)
         rf = ResolvedFont(fpath, idx, fam_real or fam_raw, upem, asc, desc, b2 or b, it2 or it)
         _FONT_CACHE[key] = rf
         return rf
 
-    # 4. Graceful fallback via fc-match default sans/serif
+    # 6. Graceful fallback via fc-match default sans/serif
     for fallback_name in ("DejaVu Sans", "Liberation Sans", "Arial", "Amiri", "FreeSans"):
         if _normalize_family(fallback_name) == target_norm:
             continue
         rf = _try_fc_match(fallback_name, bold, italic)
         if rf is not None:
+            _log_warn(f"[inkflow] Warning: Font {font_name!r} not found; falling back to {rf.family!r}.")
             _FONT_CACHE[key] = rf
             return rf
 
     # Last resort: any indexed font
     index = _build_system_font_index()
     if index:
-        fpath, idx, _fn, fam_raw, b, it = index[0]
+        fpath, idx, _names, fam_raw, b, it = index[0]
         fam_real, upem, asc, desc, b2, it2 = _read_font_metrics(fpath, idx)
         rf = ResolvedFont(fpath, idx, fam_real or fam_raw, upem, asc, desc, b2 or b, it2 or it)
+        _log_warn(f"[inkflow] Warning: Font {font_name!r} not found; falling back to {rf.family!r}.")
         _FONT_CACHE[key] = rf
         return rf
 
@@ -1864,6 +2309,8 @@ def extract_reveal_geometry(
         canvas_origin_ass=origin_ass,
         canvas_ss=ss,
         bbox_ass=bbox_ass,
+        resolved_font=resolved.family,
+        resolved_font_path=resolved.path,
     )
 
 
@@ -2307,6 +2754,7 @@ def run_job_json(job_path: str, out_path: str) -> int:
                 {
                     "index": raw_line.get("index"),
                     "direction": preview.direction,
+                    "resolved_font": preview.resolved_font,
                     "events": [ev.to_dict() for ev in events],
                 }
             )

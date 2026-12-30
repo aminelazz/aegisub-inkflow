@@ -350,6 +350,62 @@ jobs:
           }
           python -c "import json; d=json.load(open(r'$outPath', encoding='utf-8')); assert d['ok'] is True, d; assert d.get('raqm') is True, f'Expected raqm=True in Windows exe: {d}'; assert d['results'][0]['direction']=='rtl'; assert d['results'][1]['direction']=='ltr'; assert all(any('\\clip(' in e['text'] for e in r['events']) for r in d['results']); assert all(any('\\p1' in e['text'] for e in r['events']) for r in d['results']); print('Windows exe smoke test PASSED (raqm=True)')"
 
+          # Simulate NexusFont: load an external TTF temporarily via AddFontResourceW (not installed in C:\Windows\Fonts or Registry)
+          $nfDir = Join-Path $env:RUNNER_TEMP "nexusfont_sim"
+          New-Item -ItemType Directory -Force -Path $nfDir | Out-Null
+          $amiriTtf = Join-Path $nfDir "Amiri-Regular.ttf"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf" -OutFile $amiriTtf
+          $nfJob = Join-Path $nfDir "nf_job.json"
+          $nfOut = Join-Path $nfDir "nf_out.json"
+          @'
+          {
+            "play_res_x": 1280,
+            "play_res_y": 720,
+            "config": { "direction": "Auto-Detect", "brush_radius": 6.0, "pen_tip_enabled": true },
+            "lines": [
+              {
+                "index": 1,
+                "layer": 0,
+                "start_ms": 0,
+                "end_ms": 800,
+                "style_name": "Ar",
+                "text": "{\\an5\\pos(640,360)}بسم الله",
+                "style": { "name": "Ar", "fontname": "Amiri", "fontsize": 96, "alignment": 5, "outline": 2 }
+              }
+            ]
+          }
+          '@ | Set-Content -Path $nfJob -Encoding UTF8
+
+          $env:NF_TTF = $amiriTtf
+          $env:NF_EXE = ".\dist\ass_handwriting_reveal.exe"
+          $env:NF_JOB = $nfJob
+          $env:NF_OUT = $nfOut
+          @'
+          import ctypes, json, os, subprocess
+          ttf = os.environ["NF_TTF"]
+          exe = os.environ["NF_EXE"]
+          job = os.environ["NF_JOB"]
+          out = os.environ["NF_OUT"]
+          gdi32 = ctypes.windll.gdi32
+          user32 = ctypes.windll.user32
+          added = gdi32.AddFontResourceW(ttf)
+          assert added > 0, f"AddFontResourceW failed for {ttf}"
+          user32.SendMessageTimeoutW(0xFFFF, 0x001D, 0, 0, 0x0002, 1000, None)  # WM_FONTCHANGE
+          try:
+              rc = subprocess.call([exe, "--job-json", job, "--out-json", out])
+              assert rc == 0, f"Windows exe returned {rc}"
+              d = json.load(open(out, encoding="utf-8"))
+              assert d["ok"] is True, d
+              assert d.get("raqm") is True, d
+              rf = d["results"][0].get("resolved_font", "")
+              print("NexusFont simulation resolved_font:", rf)
+              assert "amiri" in rf.lower(), f"Expected Amiri from NexusFont session, got {rf!r}"
+              print("Windows NexusFont (AddFontResourceW) smoke test PASSED")
+          finally:
+              gdi32.RemoveFontResourceW(ttf)
+              user32.SendMessageTimeoutW(0xFFFF, 0x001D, 0, 0, 0x0002, 1000, None)
+          '@ | python -
+
       - name: Package Windows zip
         shell: pwsh
         env:
